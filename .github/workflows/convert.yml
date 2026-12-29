@@ -1,46 +1,53 @@
 name: Convert Muse Glimmer Uncensored
+
 on:
   workflow_dispatch:
     inputs:
       bits:
-        description: "Quantization bits (2/3/4/5/6/8)"
+        description: "Quant bits (2/3/4/5/6/8)"
         default: "3"
       group_size:
         description: "Group size"
         default: "64"
+      tag:
+        description: "Release tag"
+        default: "v1-mlx3bit-uncensored"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: convert-muse-mlx
+  cancel-in-progress: false
 
 jobs:
   convert:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true; df -h .
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install deps
-        run: pip install mlx-lm huggingface_hub
-
-      - name: Download BF16 shards
         run: |
-          python3 -c "
-          from huggingface_hub import snapshot_download
-          snapshot_download('OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored',
-                           local_dir='bf16',
-                           max_workers=4)
-          "
+          pip install --quiet numpy safetensors torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet mlx-lm
 
-      - name: Convert to MLX Affine
+      - name: Convert and upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mlx_lm.convert \
-            --hf-path ./bf16 \
-            -q ${{ github.event.inputs.bits || '3' }} \
-            -g ${{ github.event.inputs.group_size || '64' }} \
-            --mlx-path output/
+          python3 convert.py \
+            --repo "${{ github.repository }}" \
+            --tag "${{ inputs.tag }}" \
+            --bits ${{ inputs.bits }} \
+            --group-size ${{ inputs.group_size }} \
+            --workers 2
 
-      - name: Upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: Muse-Glimmer-Uncensored-MLX${{ github.event.inputs.bits || '3' }}bit
-          path: output/
