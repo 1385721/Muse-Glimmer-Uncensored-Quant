@@ -1,5 +1,7 @@
 name: Test MLX4 quantizer
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
 jobs:
   t:
     runs-on: ubuntu-24.04
