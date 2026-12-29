@@ -39,6 +39,11 @@ def _fetch(url, timeout=120):
                 print(f"  fetch retry {attempt + 1} [{u[:60]}]: {exc}", flush=True)
     raise last
 
+def read_safetensors_header(path):
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        return json.loads(f.read(n))
+
 SHARD_LIMIT = int(1.8 * 1024**3)  # GitHub Release per-asset 2 GiB cap
 
 
@@ -51,7 +56,7 @@ def http_range_download(url, dest, size, workers=4, chunk=4 * 1024**2):
 
     def fetch(part):
         s, e = part
-        for attempt in range(8):
+        for attempt in range(12):
             try:
                 req = urllib.request.Request(url, headers={"Range": f"bytes={s}-{e}", "User-Agent": "curl/8"})
                 with _safe_urlopen(req, timeout=180) as resp:
@@ -60,9 +65,9 @@ def http_range_download(url, dest, size, workers=4, chunk=4 * 1024**2):
                     raise IOError(f"short read {len(data)} != {e - s + 1}")
                 return s, data
             except Exception as exc:
-                if attempt == 7:
+                if attempt == 11:
                     raise
-                time.sleep(min(2**attempt, 30))
+                time.sleep(min(2**attempt, 20))
                 print(f"  retry {attempt + 1} [{s}-{e}]: {exc}", flush=True)
 
     with open(dest, "wb") as f:
@@ -148,14 +153,14 @@ def mlx_affine_quantize(w: torch.Tensor, bits: int = 4, group_size: int = 64):
 
 
 class ShardWriter:
-    def __init__(self, out_dir, prefix, upload_cb, total_shards):
+    def __init__(self, out_dir, prefix, upload_cb, total_shards, start_idx=0):
         self.out_dir = out_dir
         self.prefix = prefix
         self.upload_cb = upload_cb
         self.total_shards = total_shards
         self.buf = {}
         self.buf_bytes = 0
-        self.shard_idx = 0
+        self.shard_idx = start_idx
         self.weight_map = {}
         self.uploaded = []
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -215,6 +220,37 @@ class ReleaseUploader:
                 raise RuntimeError(f"release create failed: {r.stderr}")
         self.created = True
 
+    def release_asset_names(self):
+        r = subprocess.run(
+            ["gh", "api", f"repos/{self.repo}/releases/tags/{self.tag}",
+             "--jq", ".assets[].name"], capture_output=True, text=True)
+        if r.returncode != 0:
+            return set()
+        return set(x.strip() for x in r.stdout.splitlines() if x.strip())
+
+    def release_tensor_keys(self):
+        r = subprocess.run(
+            ["gh", "api", f"repos/{self.repo}/releases/tags/{self.tag}",
+             "--jq", ".assets[] | select(.name | endswith(\".safetensors\")) | .name"],
+            capture_output=True, text=True)
+        if r.returncode != 0:
+            return set()
+        keys = set()
+        for name in r.stdout.splitlines():
+            name = name.strip()
+            if not name: continue
+            out = Path("/tmp/muse-convert-resume") / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                subprocess.run(["gh", "release", "download", self.tag, name, "--repo", self.repo,
+                                "--dir", str(work_dir), "--clobber"], capture_output=True, check=True)
+                hdr = read_safetensors_header(out)
+                keys.update(k for k in hdr if k != "__metadata__")
+                out.unlink()
+            except Exception as e:
+                print(f"  resume header fetch failed {name}: {e}", flush=True)
+        return keys
+
     def __call__(self, path, display_name=None):
         self.ensure_release()
         cmd = ["gh", "release", "upload", self.tag, str(path), "--repo", self.repo, "--clobber"]
@@ -254,9 +290,26 @@ def main():
     planned_shards = max(1, int((total_src - 3.6 * 2**30) * 0.34 / SHARD_LIMIT) + 2)
     print(f"planned output shards: {planned_shards} (source {total_src / 2**30:.2f} GiB)", flush=True)
 
-    writer = ShardWriter(work, "model", uploader, planned_shards)
+    existing_names = uploader.release_asset_names()
+    existing_keys = uploader.release_tensor_keys()
+
+    # Determine which source shards are fully covered by already-uploaded tensors.
+    src_index_keys = set(src_index["weight_map"].keys())
+    done_src = set()
+    for shard in src_shards:
+        keys = {k for k, s in src_index["weight_map"].items() if s == shard}
+        if keys and keys.issubset(existing_keys):
+            done_src.add(shard)
+    print(f"resume: {len(done_src)}/{len(src_shards)} source shards already converted", flush=True)
+
+    next_shard = len([n for n in existing_names if n.startswith("model-") and n.endswith(".safetensors")])
+    print(f"resume: next output shard index = {next_shard}", flush=True)
+    writer = ShardWriter(work, "model", uploader, planned_shards, start_idx=next_shard)
 
     for shard in src_shards:
+        if shard in done_src:
+            print(f"skip {shard} (already in release)", flush=True)
+            continue
         url = f"{HF_MIRRORS[0]}/{shard}"
         size = http_head_size(url)
         dst = work / shard
@@ -277,6 +330,17 @@ def main():
         print(f"  processed {shard}", flush=True)
 
     wmap = writer.finalize()
+    # Include tensors from previously uploaded shards (resume).
+    resume_dir = Path("/tmp/muse-convert-resume")
+    for name in sorted(existing_names):
+        if not (name.startswith("model-") and name.endswith(".safetensors")): continue
+        p = resume_dir / name
+        if not p.exists():
+            subprocess.run(["gh", "release", "download", args.tag, name, "--repo", args.repo,
+                            "--dir", str(resume_dir), "--clobber"], capture_output=True, check=True)
+        hdr = read_safetensors_header(p)
+        for k in hdr:
+            if k != "__metadata__": wmap[k] = name
 
     # config.json: preserve source arch; add MLX affine quantization block.
     cfg = get_json(f"{HF_MIRRORS[0]}/config.json")
