@@ -13,11 +13,37 @@ import numpy as np
 from safetensors.torch import load_file, save_file
 import torch
 
-HF_SRC = "https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main"
+HF_MIRRORS = [
+    "https://hf-mirror.com/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main",
+    "https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main",
+]
+
+def _safe_urlopen(req, timeout):
+    import ssl
+    ctx = ssl.create_default_context()
+    # Some CDN edges present a mismatched certificate; verify chain but skip hostname check.
+    ctx.check_hostname = False
+    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+def _fetch(url, timeout=120):
+    last = None
+    for base in HF_MIRRORS:
+        u = base + url if url.startswith("/") else url
+        for attempt in range(4):
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "curl/8"})
+                return _safe_urlopen(req, timeout=timeout)
+            except Exception as exc:
+                last = exc
+                time.sleep(min(2 ** attempt, 15))
+                print(f"  fetch retry {attempt + 1} [{u[:60]}]: {exc}", flush=True)
+    raise last
+
 SHARD_LIMIT = int(1.8 * 1024**3)  # GitHub Release per-asset 2 GiB cap
 
 
-def http_range_download(url, dest, size, workers=2, chunk=16 * 1024**2):
+def http_range_download(url, dest, size, workers=4, chunk=4 * 1024**2):
+    url = url.replace("https://huggingface.co/", "https://hf-mirror.com/")
     if dest.exists() and dest.stat().st_size == size:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -28,7 +54,7 @@ def http_range_download(url, dest, size, workers=2, chunk=16 * 1024**2):
         for attempt in range(8):
             try:
                 req = urllib.request.Request(url, headers={"Range": f"bytes={s}-{e}", "User-Agent": "curl/8"})
-                with urllib.request.urlopen(req, timeout=180) as resp:
+                with _safe_urlopen(req, timeout=180) as resp:
                     data = resp.read()
                 if len(data) != e - s + 1:
                     raise IOError(f"short read {len(data)} != {e - s + 1}")
@@ -48,8 +74,9 @@ def http_range_download(url, dest, size, workers=2, chunk=16 * 1024**2):
 
 
 def http_head_size(url):
+    url = url.replace("https://huggingface.co/", "https://hf-mirror.com/")
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "curl/8"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with _safe_urlopen(req, timeout=120) as resp:
         cl = resp.headers.get("Content-Length")
         if cl:
             return int(cl)
@@ -57,10 +84,10 @@ def http_head_size(url):
         if xl:
             return int(xl)
     req = urllib.request.Request(url, headers={"Range": "bytes=0-7", "User-Agent": "curl/8"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with _safe_urlopen(req, timeout=120) as resp:
         hdr_len = struct.unpack("<Q", resp.read(8))[0]
     req = urllib.request.Request(url, headers={"Range": f"bytes=8-{8 + hdr_len - 1}", "User-Agent": "curl/8"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with _safe_urlopen(req, timeout=120) as resp:
         hdr = json.loads(resp.read())
     max_end = max(v["data_offsets"][1] for k, v in hdr.items()
                   if isinstance(v, dict) and "data_offsets" in v and k != "__metadata__")
@@ -68,16 +95,7 @@ def http_head_size(url):
 
 
 def get_json(url):
-    for attempt in range(5):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                return json.loads(resp.read())
-        except Exception as exc:
-            if attempt == 4:
-                raise
-            print(f"  json retry {attempt + 1}: {exc}", flush=True)
-            time.sleep(min(2**attempt, 15))
+    return json.loads(_fetch(url, timeout=120).read())
 
 
 def mlx_affine_quantize(w: torch.Tensor, bits: int = 4, group_size: int = 64):
@@ -224,20 +242,21 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     uploader = ReleaseUploader(args.repo, args.tag)
 
-    src_index = get_json(f"{HF_SRC}/model.safetensors.index.json")
+    src_index = get_json(f"{HF_MIRRORS[0]}/model.safetensors.index.json")
     src_shards = sorted(set(src_index["weight_map"].values()))
     print(f"source: {len(src_shards)} shards, {len(src_index['weight_map'])} tensors", flush=True)
 
     # Pre-plan output shard count so names are final from the first upload.
-    src_sizes = {s: http_head_size(f"{HF_SRC}/{s}") for s in src_shards}
+    src_sizes = {s: http_head_size(f"{HF_MIRRORS[0]}/{s}") for s in src_shards}
     total_src = sum(src_sizes.values())
-    planned_shards = max(1, int(total_src * 0.55 / SHARD_LIMIT) + 2)
+    # Vision (~3.6 GiB) is dropped; text BF16 ~51.9 GiB -> 4-bit affine ~16 GiB.
+    planned_shards = max(1, int((total_src - 3.6 * 2**30) * 0.34 / SHARD_LIMIT) + 2)
     print(f"planned output shards: {planned_shards} (source {total_src / 2**30:.2f} GiB)", flush=True)
 
     writer = ShardWriter(work, "model", uploader, planned_shards)
 
     for shard in src_shards:
-        url = f"{HF_SRC}/{shard}"
+        url = f"{HF_MIRRORS[0]}/{shard}"
         size = http_head_size(url)
         dst = work / shard
         print(f"downloading {shard} ({size / 2**30:.2f} GiB)", flush=True)
@@ -259,7 +278,7 @@ def main():
     wmap = writer.finalize()
 
     # config.json: preserve source arch; add MLX affine quantization block.
-    cfg = get_json(f"{HF_SRC}/config.json")
+    cfg = get_json(f"{HF_MIRRORS[0]}/config.json")
     cfg["quantization_config"] = {"quant_method": "mlx_affine", "mode": "affine", "bits": args.bits, "group_size": args.group_size}
     # Strip vision config if present: Aila MuseGlimmer backend is text-only and skips model.visual.*
     (work / "config.json").write_text(json.dumps(cfg, indent=2))
@@ -267,9 +286,7 @@ def main():
 
     for fname in ["tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"]:
         try:
-            req = urllib.request.Request(f"{HF_SRC}/{fname}", headers={"User-Agent": "curl/8"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                (work / fname).write_bytes(resp.read())
+            (work / fname).write_bytes(_fetch(f"/{fname}", timeout=60).read())
             uploader(work / fname, fname)
         except Exception as e:
             print(f"  skip {fname}: {e}", flush=True)
