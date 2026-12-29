@@ -1,0 +1,39 @@
+name: Test MLX4 quantizer
+on: workflow_dispatch
+jobs:
+  t:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: |
+          pip install -q numpy safetensors
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          python3 - <<'PY'
+import numpy as np, torch
+from pathlib import Path
+src=Path('convert.py').read_text()
+ns={'torch':torch,'np':np}
+exec(src[src.index('def mlx_affine_quantize'):src.index('class ShardWriter')], ns)
+fn=ns['mlx_affine_quantize']
+def ref_pack(wf,bits,gs):
+    N,K=wf.shape; qmax=(1<<bits)-1; pc=(K*bits)//32
+    out=np.zeros((N,pc),dtype=np.uint32)
+    for n in range(N):
+        row=wf[n]
+        for g in range(K//gs):
+            sl=row[g*gs:(g+1)*gs]; wmin,wmax=float(sl.min()),float(sl.max())
+            span=wmax-wmin; sc=span/qmax if span>0 else 1.0
+            for k in range(g*gs,(g+1)*gs):
+                q=int(round((row[k]-wmin)/sc)); q=max(0,min(qmax,q))
+                bp=k*bits; wi=bp>>5; bo=bp&31
+                out[n,wi] |= (q<<bo)&0xFFFFFFFF
+                if bo+bits>32: out[n,wi+1] |= (q>>(32-bo))&0xFFFFFFFF
+    return out
+for K in (64,128,6656,19968):
+    w=torch.randn(3,K,dtype=torch.float32)*0.02
+    got=fn(w,4,64); exp=ref_pack(w.numpy(),4,64)
+    assert np.array_equal(got['weight'].numpy(),exp), f'MISMATCH K={K}'
+    print(f'OK K={K} weight={tuple(got["weight"].shape)} scales={tuple(got["scales"].shape)}')
+PY
