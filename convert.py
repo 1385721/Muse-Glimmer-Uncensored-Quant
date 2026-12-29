@@ -105,51 +105,38 @@ def get_json(url):
 
 
 def mlx_affine_quantize(w: torch.Tensor, bits: int = 4, group_size: int = 64):
-    """MLX affine quantization matching Aurex quantize_mlx_affine_host bit layout.
+    """Memory-efficient MLX affine 4-bit g64 quantization matching Aurex quantize_mlx_affine_host.
 
-    w is (N, K) with K % group_size == 0 and (K * bits) % 32 == 0.
-    Packing: contiguous little-endian bit stream per row, bit_pos = k * bits.
+    4-bit packs exactly 8 contiguous values per uint32 (bit_pos = k * 4).
+    Processes rows in small chunks so peak RAM stays < 3 GiB even on 2.5 GiB shards.
     """
-    if w.ndim != 2:
-        raise ValueError(f"expected 2D weight, got shape {tuple(w.shape)}")
+    if bits != 4 or group_size != 64:
+        raise ValueError("Aila muse_glimmer_mlx4 requires bits=4, group_size=64")
+    if w.ndim != 2 or (w.shape[1] % 64) != 0:
+        raise ValueError(f"incompatible weight shape {tuple(w.shape)}")
     N, K = w.shape
-    if K % group_size != 0 or (K * bits) % 32 != 0:
-        raise ValueError(f"incompatible shape ({N}, {K}) for bits={bits} gs={group_size}")
-    wf = w.reshape(N, K).float()
-    qmax = (1 << bits) - 1
-    groups = K // group_size
-    wg = wf.reshape(N, groups, group_size)
-    wmin = wg.amin(dim=2)
-    wmax = wg.amax(dim=2)
-    span = wmax - wmin
-    scale = torch.where(span > 0, span / qmax, torch.ones_like(span))
-    bias = wmin
-    q = ((wg - bias.unsqueeze(2)) / scale.unsqueeze(2)).round().clamp(0, qmax).to(torch.int64)
-
-    packed_cols = (K * bits) // 32
-    q_flat = q.reshape(N, K)
-    bit_pos = (torch.arange(K, dtype=torch.int64) * bits)
-    w_idx = bit_pos >> 5
-    b_off = bit_pos & 31
-    # Vectorized contiguous bit packing: contributions within the same uint32 are OR-ed.
-    packed = torch.zeros((N, packed_cols), dtype=torch.int64)
-    shifts = torch.arange(N, dtype=torch.int64).unsqueeze(1)
-    packed.index_add_(1, w_idx.expand(N, K), q_flat << b_off.expand(N, K))
-    # Also add high-part spillover when a value straddles a uint32 boundary.
-    spill = b_off + bits > 32
-    if spill.any():
-        spill_cols = w_idx + 1
-        valid = spill & (spill_cols < packed_cols)
-        if valid.any():
-            cols = torch.where(valid, spill_cols, 0)
-            vals = torch.where(valid, q_flat >> (32 - b_off).expand(N, K), 0)
-            packed.index_add_(1, cols, vals)
-    packed = (packed & 0xFFFFFFFF).to(torch.uint32)
-    return {
-        "weight": packed,
-        "scales": scale.to(torch.bfloat16),
-        "biases": bias.to(torch.bfloat16),
-    }
+    groups = K // 64
+    packed_cols = K // 8
+    qmax = 15
+    weight = torch.empty((N, packed_cols), dtype=torch.uint32)
+    scales = torch.empty((N, groups), dtype=torch.bfloat16)
+    biases = torch.empty((N, groups), dtype=torch.bfloat16)
+    for n0 in range(0, N, 128):
+        n1 = min(N, n0 + 128)
+        wg = w[n0:n1].float().reshape(n1 - n0, groups, 64)
+        wmin = wg.amin(dim=2)
+        wmax = wg.amax(dim=2)
+        span = wmax - wmin
+        sc = torch.where(span > 0, span / qmax, torch.ones_like(span))
+        q = ((wg - wmin.unsqueeze(2)) / sc.unsqueeze(2)).round().clamp(0, qmax).to(torch.uint32)
+        q4 = q.reshape(n1 - n0, packed_cols, 8)
+        packed = q4[:, :, 0]
+        for i in range(1, 8):
+            packed = packed | (q4[:, :, i] << (4 * i))
+        weight[n0:n1] = packed
+        scales[n0:n1] = sc.to(torch.bfloat16)
+        biases[n0:n1] = wmin.to(torch.bfloat16)
+    return {"weight": weight, "scales": scales, "biases": biases}
 
 
 class ShardWriter:
