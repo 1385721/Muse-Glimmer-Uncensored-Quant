@@ -328,9 +328,10 @@ def main():
             # Quantize every 2D BF16/FP32 matrix; leave norms, embeddings 1D, etc. verbatim.
             if t.dtype in (torch.bfloat16, torch.float32) and t.ndim == 2 and t.numel() > 4096 and (t.shape[1] % args.group_size == 0) and ((t.shape[1] * args.bits) % 32 == 0):
                 out = mlx_affine_quantize(t, bits=args.bits, group_size=args.group_size)
-                writer.add({f"{name}.weight": out["weight"],
-                            f"{name}.scales": out["scales"],
-                            f"{name}.biases": out["biases"]})
+                prefix = name[:-len(".weight")] if name.endswith(".weight") else name
+                writer.add({f"{prefix}.weight": out["weight"],
+                            f"{prefix}.scales": out["scales"],
+                            f"{prefix}.biases": out["biases"]})
             else:
                 writer.add({name: t})
         del tensors
