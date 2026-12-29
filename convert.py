@@ -128,12 +128,12 @@ def mlx_affine_quantize(w: torch.Tensor, bits: int = 4, group_size: int = 64):
         wmax = wg.amax(dim=2)
         span = wmax - wmin
         sc = torch.where(span > 0, span / qmax, torch.ones_like(span))
-        q = ((wg - wmin.unsqueeze(2)) / sc.unsqueeze(2)).round().clamp(0, qmax).to(torch.uint32)
+        q = ((wg - wmin.unsqueeze(2)) / sc.unsqueeze(2)).round().clamp(0, qmax).to(torch.int32)
         q4 = q.reshape(n1 - n0, packed_cols, 8)
         packed = q4[:, :, 0]
         for i in range(1, 8):
             packed = packed | (q4[:, :, i] << (4 * i))
-        weight[n0:n1] = packed
+        weight[n0:n1] = packed.to(torch.uint32)
         scales[n0:n1] = sc.to(torch.bfloat16)
         biases[n0:n1] = wmin.to(torch.bfloat16)
     return {"weight": weight, "scales": scales, "biases": biases}
