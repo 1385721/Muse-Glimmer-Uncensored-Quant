@@ -236,18 +236,24 @@ class ReleaseUploader:
         if r.returncode != 0:
             return set()
         keys = set()
-        resume_dir = Path("/tmp/muse-convert-resume")
-        resume_dir.mkdir(parents=True, exist_ok=True)
         for name in r.stdout.splitlines():
             name = name.strip()
             if not name: continue
-            out = resume_dir / name
+            url = f"https://github.com/{self.repo}/releases/download/{self.tag}/{name}"
             try:
-                subprocess.run(["gh", "release", "download", self.tag, name, "--repo", self.repo,
-                                "--dir", str(resume_dir), "--clobber"], capture_output=True, check=True)
-                hdr = read_safetensors_header(out)
-                keys.update(k for k in hdr if k != "__metadata__")
-                out.unlink()
+                for attempt in range(4):
+                    try:
+                        req = urllib.request.Request(url, headers={"Range": "bytes=0-7", "User-Agent": "curl/8"})
+                        with _safe_urlopen(req, timeout=60) as resp:
+                            hdr_len = struct.unpack("<Q", resp.read(8))[0]
+                        req = urllib.request.Request(url, headers={"Range": f"bytes=8-{8 + hdr_len - 1}", "User-Agent": "curl/8"})
+                        with _safe_urlopen(req, timeout=60) as resp:
+                            hdr = json.loads(resp.read())
+                        keys.update(k for k in hdr if k != "__metadata__")
+                        break
+                    except Exception as e:
+                        if attempt == 3: raise
+                        time.sleep(min(2 ** attempt, 10))
             except Exception as e:
                 print(f"  resume header fetch failed {name}: {e}", flush=True)
         return keys
@@ -331,17 +337,21 @@ def main():
         print(f"  processed {shard}", flush=True)
 
     wmap = writer.finalize()
-    # Include tensors from previously uploaded shards (resume).
-    resume_dir = Path("/tmp/muse-convert-resume")
+    # Include tensors from previously uploaded shards (resume) via HTTP Range header reads.
     for name in sorted(existing_names):
         if not (name.startswith("model-") and name.endswith(".safetensors")): continue
-        p = resume_dir / name
-        if not p.exists():
-            subprocess.run(["gh", "release", "download", args.tag, name, "--repo", args.repo,
-                            "--dir", str(resume_dir), "--clobber"], capture_output=True, check=True)
-        hdr = read_safetensors_header(p)
-        for k in hdr:
-            if k != "__metadata__": wmap[k] = name
+        url = f"https://github.com/{self.repo}/releases/download/{args.tag}/{name}"
+        try:
+            req = urllib.request.Request(url, headers={"Range": "bytes=0-7", "User-Agent": "curl/8"})
+            with _safe_urlopen(req, timeout=60) as resp:
+                hdr_len = struct.unpack("<Q", resp.read(8))[0]
+            req = urllib.request.Request(url, headers={"Range": f"bytes=8-{8 + hdr_len - 1}", "User-Agent": "curl/8"})
+            with _safe_urlopen(req, timeout=60) as resp:
+                hdr = json.loads(resp.read())
+            for k in hdr:
+                if k != "__metadata__": wmap[k] = name
+        except Exception as e:
+            print(f"  index header fetch failed {name}: {e}", flush=True)
 
     # config.json: preserve source arch; add MLX affine quantization block.
     cfg = get_json(f"{HF_MIRRORS[0]}/config.json")
