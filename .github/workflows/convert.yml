@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       bits:
-        description: "Quant bits (2/3/4/5/6/8)"
-        default: "3"
+        description: "Quant bits (Aila muse_glimmer_mlx4 requires 4)"
+        default: "4"
       group_size:
         description: "Group size"
         default: "64"
       tag:
         description: "Release tag"
-        default: "v1-mlx3bit-uncensored"
+        default: "v1-mlx4bit-uncensored"
 
 permissions:
   contents: write
@@ -37,8 +37,8 @@ jobs:
 
       - name: Install deps
         run: |
-          pip install --quiet numpy safetensors torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet mlx-lm
+          pip install --quiet numpy safetensors
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Convert and upload
         env:
@@ -50,4 +50,3 @@ jobs:
             --bits ${{ inputs.bits }} \
             --group-size ${{ inputs.group_size }} \
             --workers 2
-

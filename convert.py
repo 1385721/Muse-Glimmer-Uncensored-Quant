@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Stream-convert OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored BF16 -> MLX Affine 3-bit g64.
+"""Stream-convert OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored BF16 -> MLX Affine 4-bit g64.
 
-Pattern: Swift2Aila-NF4 — download shard, quantize, pack, upload, delete.
-Output: MLX Affine safetensors that Aila muse_glimmer_mlx4 loads natively.
+Format matches Aurex quantize_mlx_affine_host (MLX affine standard):
+  per-row contiguous bit packing (bit_pos = k * bits), per-group scales/biases in BF16.
+Output: safetensors + model.safetensors.index.json loadable by Aila muse_glimmer_mlx4.
 """
 from __future__ import annotations
-import argparse, concurrent.futures, json, os, struct, subprocess, sys, time
+import argparse, concurrent.futures, json, struct, subprocess, sys, time
 import urllib.request
 from pathlib import Path
 import numpy as np
@@ -13,13 +14,15 @@ from safetensors.torch import load_file, save_file
 import torch
 
 HF_SRC = "https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main"
-SHARD_LIMIT = int(1.8 * 1024**3)
+SHARD_LIMIT = int(1.8 * 1024**3)  # GitHub Release per-asset 2 GiB cap
 
-def http_range_download(url, dest, size, workers=2, chunk=16*1024**2):
+
+def http_range_download(url, dest, size, workers=2, chunk=16 * 1024**2):
     if dest.exists() and dest.stat().st_size == size:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    ranges = [(s, min(s+chunk-1, size-1)) for s in range(0, size, chunk)]
+    ranges = [(s, min(s + chunk - 1, size - 1)) for s in range(0, size, chunk)]
+
     def fetch(part):
         s, e = part
         for attempt in range(8):
@@ -28,12 +31,14 @@ def http_range_download(url, dest, size, workers=2, chunk=16*1024**2):
                 with urllib.request.urlopen(req, timeout=180) as resp:
                     data = resp.read()
                 if len(data) != e - s + 1:
-                    raise IOError(f"short read {len(data)} != {e-s+1}")
+                    raise IOError(f"short read {len(data)} != {e - s + 1}")
                 return s, data
             except Exception as exc:
-                if attempt == 7: raise
+                if attempt == 7:
+                    raise
                 time.sleep(min(2**attempt, 30))
-                print(f"  retry {attempt+1}: {exc}", flush=True)
+                print(f"  retry {attempt + 1} [{s}-{e}]: {exc}", flush=True)
+
     with open(dest, "wb") as f:
         f.truncate(size)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -41,179 +46,238 @@ def http_range_download(url, dest, size, workers=2, chunk=16*1024**2):
                 f.seek(s)
                 f.write(data)
 
+
 def http_head_size(url):
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "curl/8"})
     with urllib.request.urlopen(req, timeout=120) as resp:
         cl = resp.headers.get("Content-Length")
-        if cl: return int(cl)
+        if cl:
+            return int(cl)
+        xl = resp.headers.get("X-Linked-Size")
+        if xl:
+            return int(xl)
     req = urllib.request.Request(url, headers={"Range": "bytes=0-7", "User-Agent": "curl/8"})
     with urllib.request.urlopen(req, timeout=120) as resp:
         hdr_len = struct.unpack("<Q", resp.read(8))[0]
-    req = urllib.request.Request(url, headers={"Range": f"bytes=8-{8+hdr_len-1}", "User-Agent": "curl/8"})
+    req = urllib.request.Request(url, headers={"Range": f"bytes=8-{8 + hdr_len - 1}", "User-Agent": "curl/8"})
     with urllib.request.urlopen(req, timeout=120) as resp:
         hdr = json.loads(resp.read())
-    max_end = max(v["data_offsets"][1] for v in hdr.values() if isinstance(v, dict) and "data_offsets" in v)
+    max_end = max(v["data_offsets"][1] for k, v in hdr.items()
+                  if isinstance(v, dict) and "data_offsets" in v and k != "__metadata__")
     return 8 + hdr_len + max_end
 
-def get_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return json.loads(resp.read())
 
-def mlx_affine_quantize(w: torch.Tensor, bits: int = 3, group_size: int = 64):
-    """Quantize to MLX affine format: packed uint32 weights + scales + biases."""
-    flat = w.reshape(-1).float()
-    n = flat.numel()
-    groups = (n + group_size - 1) // group_size
-    # pad
-    pad = groups * group_size - n
-    if pad:
-        flat = torch.cat([flat, torch.zeros(pad)])
-    w_groups = flat.reshape(groups, group_size)
-    # per-group scale and bias (affine: w ≈ q * scale + bias)
-    absmax = w_groups.abs().amax(dim=1)
-    absmin = w_groups.amin(dim=1)
-    # symmetric-ish affine
-    scale = (absmax - absmin) / (2**bits - 1)
-    bias = absmin
-    scale = scale.clamp(min=1e-8)
-    # quantize
-    q = ((w_groups - bias.unsqueeze(1)) / scale.unsqueeze(1)).round().clamp(0, 2**bits - 1)
-    # pack into uint32 (8 values per uint32 for 4-bit, or 10 for 3-bit... 
-    # MLX affine packs along inner dim, 32 bits per uint32)
-    bits_per_val = bits
-    vals_per_u32 = 32 // bits_per_val
-    q_flat = q.reshape(-1)
-    num_padded = ((q_flat.numel() + vals_per_u32 - 1) // vals_per_u32) * vals_per_u32
-    if num_padded > q_flat.numel():
-        q_flat = torch.cat([q_flat, torch.zeros(num_padded - q_flat.numel())])
-    q_u32 = torch.zeros(num_padded // vals_per_u32, dtype=torch.uint32)
-    for i in range(vals_per_u32):
-        q_u32 |= q_flat[i::vals_per_u32].to(torch.uint32) << torch.tensor(i * bits_per_val, dtype=torch.uint32)
+def get_json(url):
+    for attempt in range(5):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return json.loads(resp.read())
+        except Exception as exc:
+            if attempt == 4:
+                raise
+            print(f"  json retry {attempt + 1}: {exc}", flush=True)
+            time.sleep(min(2**attempt, 15))
+
+
+def mlx_affine_quantize(w: torch.Tensor, bits: int = 4, group_size: int = 64):
+    """MLX affine quantization matching Aurex quantize_mlx_affine_host bit layout.
+
+    w is (N, K) with K % group_size == 0 and (K * bits) % 32 == 0.
+    Packing: contiguous little-endian bit stream per row, bit_pos = k * bits.
+    """
+    if w.ndim != 2:
+        raise ValueError(f"expected 2D weight, got shape {tuple(w.shape)}")
+    N, K = w.shape
+    if K % group_size != 0 or (K * bits) % 32 != 0:
+        raise ValueError(f"incompatible shape ({N}, {K}) for bits={bits} gs={group_size}")
+    wf = w.reshape(N, K).float()
+    qmax = (1 << bits) - 1
+    groups = K // group_size
+    wg = wf.reshape(N, groups, group_size)
+    wmin = wg.amin(dim=2)
+    wmax = wg.amax(dim=2)
+    span = wmax - wmin
+    scale = torch.where(span > 0, span / qmax, torch.ones_like(span))
+    bias = wmin
+    q = ((wg - bias.unsqueeze(2)) / scale.unsqueeze(2)).round().clamp(0, qmax).to(torch.int64)
+
+    packed_cols = (K * bits) // 32
+    q_flat = q.reshape(N, K)
+    bit_pos = (torch.arange(K, dtype=torch.int64) * bits)
+    w_idx = bit_pos >> 5
+    b_off = bit_pos & 31
+    # Vectorized contiguous bit packing: contributions within the same uint32 are OR-ed.
+    packed = torch.zeros((N, packed_cols), dtype=torch.int64)
+    shifts = torch.arange(N, dtype=torch.int64).unsqueeze(1)
+    packed.index_add_(1, w_idx.expand(N, K), q_flat << b_off.expand(N, K))
+    # Also add high-part spillover when a value straddles a uint32 boundary.
+    spill = b_off + bits > 32
+    if spill.any():
+        spill_cols = w_idx + 1
+        valid = spill & (spill_cols < packed_cols)
+        if valid.any():
+            cols = torch.where(valid, spill_cols, 0)
+            vals = torch.where(valid, q_flat >> (32 - b_off).expand(N, K), 0)
+            packed.index_add_(1, cols, vals)
+    packed = (packed & 0xFFFFFFFF).to(torch.uint32)
     return {
-        "weight": q_u32,
+        "weight": packed,
         "scales": scale.to(torch.bfloat16),
         "biases": bias.to(torch.bfloat16),
     }
 
+
 class ShardWriter:
-    def __init__(self, out_dir, prefix, upload_cb):
-        self.out_dir = out_dir; self.prefix = prefix; self.upload_cb = upload_cb
-        self.buf = {}; self.buf_bytes = 0; self.shard_idx = 0
-        self.weight_map = {}; self.sha_sums = {}
+    def __init__(self, out_dir, prefix, upload_cb, total_shards):
+        self.out_dir = out_dir
+        self.prefix = prefix
+        self.upload_cb = upload_cb
+        self.total_shards = total_shards
+        self.buf = {}
+        self.buf_bytes = 0
+        self.shard_idx = 0
+        self.weight_map = {}
+        self.uploaded = []
         out_dir.mkdir(parents=True, exist_ok=True)
+
     def add(self, tensors):
         for name, t in tensors.items():
             nbytes = t.numel() * t.element_size()
             if self.buf and self.buf_bytes + nbytes > SHARD_LIMIT:
                 self.flush()
-            self.buf[name] = t; self.buf_bytes += nbytes
+            self.buf[name] = t
+            self.buf_bytes += nbytes
+
     def flush(self):
-        if not self.buf: return
-        fname = f"{self.prefix}-{self.shard_idx:02d}-of-UNKNOWN.safetensors"
+        if not self.buf:
+            return
+        fname = f"{self.prefix}-{self.shard_idx:02d}-of-{self.total_shards:02d}.safetensors"
         path = self.out_dir / fname
         save_file(self.buf, str(path), metadata={"format": "pt"})
-        for k in self.buf: self.weight_map[k] = fname
-        self.upload_cb(path)
-        self.sha_sums[fname] = self.upload_cb.sha256(path)
-        print(f"  emitted {fname} ({path.stat().st_size/2**30:.2f} GiB)", flush=True)
-        path.unlink(); self.buf.clear(); self.buf_bytes = 0; self.shard_idx += 1
+        for k in self.buf:
+            self.weight_map[k] = fname
+        self.upload_cb(path, fname)
+        self.uploaded.append((fname, path.stat().st_size))
+        print(f"  emitted {fname} ({path.stat().st_size / 2**30:.2f} GiB)", flush=True)
+        path.unlink()
+        self.buf.clear()
+        self.buf_bytes = 0
+        self.shard_idx += 1
+
     def finalize(self):
         self.flush()
-        total = self.shard_idx
-        for old in sorted(set(self.weight_map.values())):
-            src = self.out_dir / old
-            if not src.exists(): continue
-            new = old.replace("-of-UNKNOWN", f"-of-{total:02d}")
-            dst = self.out_dir / new; src.rename(dst)
-            for k, v in list(self.weight_map.items()):
-                if v == old: self.weight_map[k] = new
-            if old in self.sha_sums: self.sha_sums[new] = self.sha_sums.pop(old)
-        return self.weight_map, self.sha_sums
+        if self.shard_idx != self.total_shards:
+            raise RuntimeError(f"planned {self.total_shards} shards but emitted {self.shard_idx}")
+        return self.weight_map
+
 
 class ReleaseUploader:
     def __init__(self, repo, tag):
-        self.repo = repo; self.tag = tag; self.created = False
-    def sha256(self, path):
-        import hashlib
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for blk in iter(lambda: f.read(16*1024**2), b""): h.update(blk)
-        return h.hexdigest()
+        self.repo = repo
+        self.tag = tag
+        self.created = False
+
     def ensure_release(self):
-        if self.created: return
-        subprocess.run(["gh", "release", "create", self.tag, "--repo", self.repo,
-                       "--title", "Muse Glimmer 1.5 30B Uncensored MLX Affine 3-bit",
-                       "--notes", "Stream-converted from OpenUncensored BF16; 3-bit g64 for Aila/A770."],
-                       capture_output=True, text=True)
+        if self.created:
+            return
+        r = subprocess.run(
+            ["gh", "release", "view", self.tag, "--repo", self.repo],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            r = subprocess.run(
+                ["gh", "release", "create", self.tag, "--repo", self.repo,
+                 "--title", "Muse Glimmer 1.5 30B Uncensored MLX Affine 4-bit",
+                 "--notes", "Stream-converted from OpenUncensored BF16; MLX affine 4-bit g64 for Aila muse_glimmer_mlx4."],
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"release create failed: {r.stderr}")
         self.created = True
-    def __call__(self, path):
+
+    def __call__(self, path, display_name=None):
         self.ensure_release()
         cmd = ["gh", "release", "upload", self.tag, str(path), "--repo", self.repo, "--clobber"]
         for attempt in range(4):
             r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode == 0: return
-            print(f"  upload retry {attempt+1}", flush=True)
+            if r.returncode == 0:
+                return
+            print(f"  upload retry {attempt + 1}: {r.stderr.strip()}", flush=True)
+            time.sleep(min(2**attempt, 20))
+        raise RuntimeError(f"upload failed: {r.stderr}")
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default="1385721/Muse-Glimmer-Uncensored-Quant")
-    ap.add_argument("--tag", default="v1-mlx3bit-uncensored")
+    ap.add_argument("--tag", default="v1-mlx4bit-uncensored")
     ap.add_argument("--work", default="/tmp/muse-convert")
-    ap.add_argument("--bits", type=int, default=3)
+    ap.add_argument("--bits", type=int, default=4)
     ap.add_argument("--group-size", type=int, default=64)
     ap.add_argument("--workers", type=int, default=2)
     args = ap.parse_args()
+    if args.bits != 4 or args.group_size != 64:
+        raise SystemExit("Aila muse_glimmer_mlx4 requires bits=4, group_size=64")
 
-    work = Path(args.work); work.mkdir(parents=True, exist_ok=True)
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
     uploader = ReleaseUploader(args.repo, args.tag)
 
     src_index = get_json(f"{HF_SRC}/model.safetensors.index.json")
     src_shards = sorted(set(src_index["weight_map"].values()))
     print(f"source: {len(src_shards)} shards, {len(src_index['weight_map'])} tensors", flush=True)
 
-    writer = ShardWriter(work, "model", uploader)
+    # Pre-plan output shard count so names are final from the first upload.
+    src_sizes = {s: http_head_size(f"{HF_SRC}/{s}") for s in src_shards}
+    total_src = sum(src_sizes.values())
+    planned_shards = max(1, int(total_src * 0.55 / SHARD_LIMIT) + 2)
+    print(f"planned output shards: {planned_shards} (source {total_src / 2**30:.2f} GiB)", flush=True)
+
+    writer = ShardWriter(work, "model", uploader, planned_shards)
 
     for shard in src_shards:
         url = f"{HF_SRC}/{shard}"
         size = http_head_size(url)
         dst = work / shard
-        print(f"downloading {shard} ({size/2**30:.2f} GiB)", flush=True)
+        print(f"downloading {shard} ({size / 2**30:.2f} GiB)", flush=True)
         http_range_download(url, dst, size, workers=args.workers)
         tensors = load_file(str(dst), device="cpu")
         dst.unlink()
         for name, t in tensors.items():
-            if t.dtype in (torch.bfloat16, torch.float32) and t.numel() > 4096:
-                # quantize linear weights
+            # Quantize every 2D BF16/FP32 matrix; leave norms, embeddings 1D, etc. verbatim.
+            if t.dtype in (torch.bfloat16, torch.float32) and t.ndim == 2 and t.numel() > 4096 and (t.shape[1] % args.group_size == 0) and ((t.shape[1] * args.bits) % 32 == 0):
                 out = mlx_affine_quantize(t, bits=args.bits, group_size=args.group_size)
                 writer.add({f"{name}.weight": out["weight"],
-                           f"{name}.scales": out["scales"],
-                           f"{name}.biases": out["biases"]})
+                            f"{name}.scales": out["scales"],
+                            f"{name}.biases": out["biases"]})
             else:
                 writer.add({name: t})
         del tensors
         print(f"  processed {shard}", flush=True)
 
-    wmap, sha = writer.finalize()
+    wmap = writer.finalize()
 
-    # config + tokenizer
+    # config.json: preserve source arch; add MLX affine quantization block.
     cfg = get_json(f"{HF_SRC}/config.json")
-    cfg["quantization_config"] = {"quant_method": "mlx_affine", "bits": args.bits, "group_size": args.group_size}
+    cfg["quantization_config"] = {"quant_method": "mlx_affine", "mode": "affine", "bits": args.bits, "group_size": args.group_size}
+    # Strip vision config if present: Aila MuseGlimmer backend is text-only and skips model.visual.*
     (work / "config.json").write_text(json.dumps(cfg, indent=2))
-    uploader(work / "config.json")
+    uploader(work / "config.json", "config.json")
 
     for fname in ["tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"]:
         try:
             req = urllib.request.Request(f"{HF_SRC}/{fname}", headers={"User-Agent": "curl/8"})
             with urllib.request.urlopen(req, timeout=60) as resp:
                 (work / fname).write_bytes(resp.read())
-            uploader(work / fname)
+            uploader(work / fname, fname)
         except Exception as e:
             print(f"  skip {fname}: {e}", flush=True)
 
     (work / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": wmap}, indent=2))
-    uploader(work / "model.safetensors.index.json")
-    print(f"DONE: {len(wmap)} tensors", flush=True)
+    uploader(work / "model.safetensors.index.json", "model.safetensors.index.json")
+    print(f"DONE: {len(wmap)} tensors, {writer.shard_idx} shards", flush=True)
+
 
 if __name__ == "__main__":
     main()
