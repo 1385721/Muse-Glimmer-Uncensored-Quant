@@ -11,7 +11,7 @@ on:
         default: "64"
       tag:
         description: "Release tag"
-        default: "v1-mlx4bit-uncensored"
+        default: "v1-mlx4bit-uncensored-final"
 
 permissions:
   contents: write
@@ -23,7 +23,7 @@ concurrency:
 jobs:
   convert:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 

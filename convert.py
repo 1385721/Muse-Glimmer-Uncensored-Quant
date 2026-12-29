@@ -273,7 +273,7 @@ class ReleaseUploader:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default="1385721/Muse-Glimmer-Uncensored-Quant")
-    ap.add_argument("--tag", default="v1-mlx4bit-uncensored")
+    ap.add_argument("--tag", default="v1-mlx4bit-uncensored-final")
     ap.add_argument("--work", default="/tmp/muse-convert")
     ap.add_argument("--bits", type=int, default=4)
     ap.add_argument("--group-size", type=int, default=64)
