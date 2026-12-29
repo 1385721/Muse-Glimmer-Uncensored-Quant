@@ -236,14 +236,15 @@ class ReleaseUploader:
         if r.returncode != 0:
             return set()
         keys = set()
+        resume_dir = Path("/tmp/muse-convert-resume")
+        resume_dir.mkdir(parents=True, exist_ok=True)
         for name in r.stdout.splitlines():
             name = name.strip()
             if not name: continue
-            out = Path("/tmp/muse-convert-resume") / name
-            out.parent.mkdir(parents=True, exist_ok=True)
+            out = resume_dir / name
             try:
                 subprocess.run(["gh", "release", "download", self.tag, name, "--repo", self.repo,
-                                "--dir", str(work_dir), "--clobber"], capture_output=True, check=True)
+                                "--dir", str(resume_dir), "--clobber"], capture_output=True, check=True)
                 hdr = read_safetensors_header(out)
                 keys.update(k for k in hdr if k != "__metadata__")
                 out.unlink()
