@@ -81,23 +81,31 @@ def http_range_download(url, dest, size, workers=4, chunk=4 * 1024**2):
 
 def http_head_size(url):
     url = url.replace("https://huggingface.co/", "https://hf-mirror.com/")
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "curl/8"})
-    with _safe_urlopen(req, timeout=120) as resp:
-        cl = resp.headers.get("Content-Length")
-        if cl:
-            return int(cl)
-        xl = resp.headers.get("X-Linked-Size")
-        if xl:
-            return int(xl)
-    req = urllib.request.Request(url, headers={"Range": "bytes=0-7", "User-Agent": "curl/8"})
-    with _safe_urlopen(req, timeout=120) as resp:
-        hdr_len = struct.unpack("<Q", resp.read(8))[0]
-    req = urllib.request.Request(url, headers={"Range": f"bytes=8-{8 + hdr_len - 1}", "User-Agent": "curl/8"})
-    with _safe_urlopen(req, timeout=120) as resp:
-        hdr = json.loads(resp.read())
-    max_end = max(v["data_offsets"][1] for k, v in hdr.items()
-                  if isinstance(v, dict) and "data_offsets" in v and k != "__metadata__")
-    return 8 + hdr_len + max_end
+    last = None
+    for attempt in range(8):
+        try:
+            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "curl/8"})
+            with _safe_urlopen(req, timeout=120) as resp:
+                cl = resp.headers.get("Content-Length")
+                if cl:
+                    return int(cl)
+                xl = resp.headers.get("X-Linked-Size")
+                if xl:
+                    return int(xl)
+            req = urllib.request.Request(url, headers={"Range": "bytes=0-7", "User-Agent": "curl/8"})
+            with _safe_urlopen(req, timeout=120) as resp:
+                hdr_len = struct.unpack("<Q", resp.read(8))[0]
+            req = urllib.request.Request(url, headers={"Range": f"bytes=8-{8 + hdr_len - 1}", "User-Agent": "curl/8"})
+            with _safe_urlopen(req, timeout=120) as resp:
+                hdr = json.loads(resp.read())
+            max_end = max(v["data_offsets"][1] for k, v in hdr.items()
+                          if isinstance(v, dict) and "data_offsets" in v and k != "__metadata__")
+            return 8 + hdr_len + max_end
+        except Exception as exc:
+            last = exc
+            print(f"  head retry {attempt + 1}: {exc}", flush=True)
+            time.sleep(min(2 ** attempt, 20))
+    raise last
 
 
 def get_json(url):
