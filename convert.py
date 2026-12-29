@@ -68,9 +68,15 @@ def http_range_download(url, dest, size, workers=4, chunk=4 * 1024**2):
     with open(dest, "wb") as f:
         f.truncate(size)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            done = 0
+            next_log = 0
             for s, data in pool.map(fetch, ranges):
                 f.seek(s)
                 f.write(data)
+                done += len(data)
+                if done >= next_log:
+                    print(f"  downloaded {done / 2**20:.0f} / {size / 2**20:.0f} MiB", flush=True)
+                    next_log += 128 * 1024**2
 
 
 def http_head_size(url):
