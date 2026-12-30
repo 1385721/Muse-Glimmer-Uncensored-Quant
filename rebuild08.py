@@ -88,14 +88,18 @@ def main():
         capture_output=True, check=True).stdout
     idx = json.loads(idx_bytes)
     (WORK / "model.safetensors.index.json").write_bytes(idx_bytes)
-    wmap = idx["weight_map"]
-    print("index tensors:", len(wmap), flush=True)
-    # Determine missing source text tensors: a source .weight is present if it
-    # appears verbatim OR has quantized .scales/.biases companions.
+    wmap = {k: v for k, v in idx["weight_map"].items()
+            if v in EXPECTED_SHARDS and v != "model-08-of-11.safetensors"}
+    print("index tensors (excluding model-08):", len(wmap), flush=True)
+    # Determine missing source text tensors from actual headers of shards 00..07.
     src_idx = json.loads(fetch(f"{SRC}/model.safetensors.index.json", timeout=60))["weight_map"]
     vis = {k for k in src_idx if ".visual." in k or "vision" in k.lower()}
     text = set(src_idx) - vis
     have = set(wmap)
+    for shard in EXPECTED_SHARDS[:-1]:
+        url = f"https://github.com/{REPO}/releases/download/{TAG}/{shard}"
+        h = header(url)
+        have.update(k for k in h if k != "__metadata__")
     missing = {k for k in text
                if k not in have and not (k.endswith(".weight") and (k + ".scales") in have)}
     print("missing source tensors:", len(missing), flush=True)
