@@ -51,7 +51,11 @@ def read_header(url):
 
 
 def upload(path, name):
-    cmd = ["gh", "release", "upload", TAG, str(path), "--repo", REPO, "--clobber"]
+    # gh release upload --clobber silently creates '<name>.new' on some gh versions;
+    # delete the existing asset explicitly before uploading.
+    subprocess.run(["gh", "release", "delete-asset", TAG, name, "--repo", REPO, "--yes"],
+                   capture_output=True, text=True)
+    cmd = ["gh", "release", "upload", TAG, str(path), "--repo", REPO]
     for a in range(4):
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode == 0:
