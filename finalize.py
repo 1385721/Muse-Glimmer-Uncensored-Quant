@@ -85,14 +85,22 @@ def main():
                 wmap[k] = name
         print(f"  header {name}: {len(h) - ('__metadata__' in h)} tensors", flush=True)
 
-    # 2. Verify text completeness against source index.
+    # 2. Verify text completeness against source index (2D matrices are quantized 1->3).
     src = json.loads(fetch(f"{SRC_BASE}/model.safetensors.index.json", timeout=60))
     vis_src = {k for k in src["weight_map"] if ".visual." in k or "vision" in k.lower()}
     text_src = set(src["weight_map"]) - vis_src
     vis_rel = {k for k in wmap if ".visual." in k or "vision" in k.lower()}
     text_rel = set(wmap) - vis_rel
-    if not text_src.issubset(text_rel):
-        raise RuntimeError(f"missing text tensors: {sorted(text_src - text_rel)[:10]}")
+    # Every source text tensor must be present either verbatim or as .weight/.scales/.biases.
+    remapped = set()
+    for k in text_src:
+        if k in text_rel:
+            remapped.add(k)
+        elif all(k + s in text_rel for s in (".weight", ".scales", ".biases")):
+            remapped.add(k)
+    missing = text_src - remapped
+    if missing:
+        raise RuntimeError(f"missing text tensors: {sorted(missing)[:10]}")
     print(f"text tensors: {len(text_rel)} (source {len(text_src)}), vision to strip: {len(vis_rel)}", flush=True)
 
     # 3. Rewrite any shard containing vision tensors by copying only text tensor byte ranges.
