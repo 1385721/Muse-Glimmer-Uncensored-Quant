@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Rebuild model-08-of-11.safetensors from source shards 11/12 for missing text tensors."""
+"""Rebuild model-08-of-11.safetensors from source shards 11/12 for layers 50/51 text tensors."""
 from __future__ import annotations
 import json, os, ssl, struct, subprocess, time, urllib.request
 from pathlib import Path
-import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 
 REPO = "1385721/Muse-Glimmer-Uncensored-Quant"
 TAG = "v1-mlx4bit-uncensored-final"
 SRC = "https://hf-mirror.com/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/main"
-REL = f"https://github.com/{REPO}/releases/download/{TAG}"
 WORK = Path("/tmp/muse-rebuild08")
 WORK.mkdir(parents=True, exist_ok=True)
 CTX = ssl.create_default_context()
 CTX.check_hostname = False
+
+EXPECTED_SHARDS = [f"model-{i:02d}-of-11.safetensors" for i in range(9)]
 
 
 def fetch(url, timeout=180, retries=6):
@@ -78,33 +78,33 @@ def mlx_affine_quantize(w, bits=4, group_size=64):
 
 
 def main():
-    # 1. Current release shards (00..07) + index
-    assets = subprocess.run(["gh", "release", "view", TAG, "--repo", REPO, "--json", "assets", "--jq", ".assets[].name"],
-                            capture_output=True, text=True, check=True).stdout.splitlines()
-    shards = sorted(a.strip() for a in assets if a.startswith("model-") and a.endswith(".safetensors"))
-    print("existing shards:", shards, flush=True)
-    idx = json.loads(fetch(f"{REL}/model.safetensors.index.json", timeout=60))
+    # Authoritative wmap via gh api (GitHub Release CDN can serve stale bytes).
+    aid = subprocess.run(
+        ["gh", "api", f"repos/{REPO}/releases/tags/{TAG}",
+         "--jq", '.assets[] | select(.name=="model.safetensors.index.json") | .id'],
+        capture_output=True, text=True, check=True).stdout.strip()
+    idx_bytes = subprocess.run(
+        ["gh", "api", f"repos/{REPO}/releases/assets/{aid}", "-H", "Accept: application/octet-stream"],
+        capture_output=True, check=True).stdout
+    idx = json.loads(idx_bytes)
+    (WORK / "model.safetensors.index.json").write_bytes(idx_bytes)
     wmap = idx["weight_map"]
     print("index tensors:", len(wmap), flush=True)
-
-    # 2. Source text tensors that are missing from existing shards
+    # Determine missing source text tensors: a source .weight is present if it
+    # appears verbatim OR has quantized .scales/.biases companions.
     src_idx = json.loads(fetch(f"{SRC}/model.safetensors.index.json", timeout=60))["weight_map"]
     vis = {k for k in src_idx if ".visual." in k or "vision" in k.lower()}
     text = set(src_idx) - vis
-    have_names = set(wmap)
-    missing = set()
-    for k in text:
-        if k in have_names:
-            missing.add(k)
-        elif k.endswith(".weight") and not any(k + s in have_names for s in (".scales", ".biases")):
-            missing.add(k)
-    if not missing:
-        raise RuntimeError("no missing tensors detected; refusing to write empty shard")
+    have = set(wmap)
+    missing = {k for k in text
+               if k not in have and not (k.endswith(".weight") and (k + ".scales") in have)}
     print("missing source tensors:", len(missing), flush=True)
+    if not missing:
+        raise RuntimeError("no missing tensors; refusing to write empty shard")
     for k in sorted(missing):
         print("  ", k, "<==", src_idx[k], flush=True)
+    assert len(missing) == 21, f"expected 21 missing tensors, got {len(missing)}"
 
-    # 3. Download only needed source shards, extract missing tensors, quantize
     out = {}
     for shard in sorted({src_idx[k] for k in missing}):
         url = f"{SRC}/{shard}"
@@ -130,10 +130,10 @@ def main():
                     out[prefix + "." + suf] = qt
             else:
                 out[k] = t
-            print(f"  rebuilt {k} {tuple(t.shape)} -> {list(out.keys())[-1]}", flush=True)
         del blob
+        print(f"  processed {shard}: {len(wanted)} tensors", flush=True)
 
-    # 4. Save and upload model-08-of-11.safetensors
+    assert len(out) == 49, f"expected 49 output tensors, got {len(out)}"
     name = "model-08-of-11.safetensors"
     path = WORK / name
     save_file(out, str(path), metadata={"format": "pt"})
@@ -141,7 +141,6 @@ def main():
     subprocess.run(["gh", "release", "upload", TAG, str(path), "--repo", REPO], check=True)
     print("uploaded", name, flush=True)
 
-    # 5. Update index
     for k in out:
         wmap[k] = name
     idx["weight_map"] = {k: wmap[k] for k in sorted(wmap)}
