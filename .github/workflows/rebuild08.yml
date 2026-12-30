@@ -1,0 +1,29 @@
+name: Rebuild Muse Glimmer model-08
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: convert-muse-mlx
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: |
+          pip install --quiet numpy safetensors
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Rebuild model-08
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 rebuild08.py
