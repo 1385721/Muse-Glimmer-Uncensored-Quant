@@ -91,13 +91,15 @@ def main():
     src_idx = json.loads(fetch(f"{SRC}/model.safetensors.index.json", timeout=60))["weight_map"]
     vis = {k for k in src_idx if ".visual." in k or "vision" in k.lower()}
     text = set(src_idx) - vis
-    have = set()
+    have_names = set(wmap)
+    missing = set()
     for k in text:
-        if k in wmap:
-            have.add(k)
-        elif k.endswith(".weight") and all(k[:-7] + s in wmap for s in (".weight", ".scales", ".biases")):
-            have.add(k)
-    missing = text - have
+        if k in have_names:
+            missing.add(k)
+        elif k.endswith(".weight") and not any(k + s in have_names for s in (".scales", ".biases")):
+            missing.add(k)
+    if not missing:
+        raise RuntimeError("no missing tensors detected; refusing to write empty shard")
     print("missing source tensors:", len(missing), flush=True)
     for k in sorted(missing):
         print("  ", k, "<==", src_idx[k], flush=True)
